@@ -1,0 +1,37 @@
+/* Shared by ordinary notes and independently stored chapters. */
+.note-edit-toolbar{position:sticky;top:0;z-index:12;min-width:0;background:var(--background);border-bottom:1px solid var(--border);border-radius:12px 12px 0 0}
+.note-edit-top{display:flex;align-items:center;gap:8px;padding:10px 12px}
+.note-edit-context{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px;padding-inline:4px}
+.note-edit-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--foreground);font-size:13px;font-weight:500}
+.note-edit-status{color:var(--muted-foreground);font-size:12px;line-height:18px}
+.note-edit-status[data-state=failed]{color:var(--destructive)}
+.note-edit-toolbar [data-slot=button]{flex-shrink:0;min-height:44px;min-width:44px}
+.note-edit-toolbar [aria-pressed=true]{color:var(--primary);background:var(--accent)}
+.note-edit-done{padding-inline:14px}
+.note-edit-format{display:flex;align-items:center;gap:4px;padding:4px 8px;border-top:1px solid var(--border);min-width:0}
+.note-edit-format-scroll{display:flex;flex:1;align-items:center;gap:2px;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.note-edit-format-scroll>[data-slot=button]{padding-inline:10px;gap:5px}
+.note-edit-style[data-slot=select-trigger]{width:96px;min-height:44px;flex-shrink:0;background:transparent;border-color:transparent;box-shadow:none}
+.note-edit-style-menu[data-slot=select-content]{width:180px}
+.note-edit-heading-preview{font-weight:600}
+.note-edit-heading-preview.level-1{font-size:24px}
+.note-edit-heading-preview.level-2{font-size:20px}
+.note-edit-heading-preview.level-3{font-size:17px}
+.note-edit-history{position:relative;display:inline-flex;flex-shrink:0;align-items:center;gap:4px;margin-left:4px}
+.note-edit-history::after{content:'';position:absolute;left:50%;top:50%;width:1px;height:14px;transform:translate(-50%,-50%);background:var(--border);pointer-events:none}
+.note-edit-history>[data-slot=button]{border-radius:6px;background:transparent;color:var(--muted-foreground)}
+.note-edit-history>[data-slot=button]:disabled{background:transparent;opacity:.4}
+.note-edit-history>[data-slot=button]:not(:disabled):hover{background:var(--accent);color:var(--foreground)}
+.learning-action-menu-item[data-active=true]{color:var(--primary);background:var(--accent)}
+.note-edit-notice{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;color:var(--muted-foreground)}
+.note-edit-link-dialog form{display:grid;gap:16px}
+.note-edit-link-actions,.note-backup-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px}
+.note-edit-link-dialog [role=alert]{font-size:13px;color:var(--destructive)}
+.note-backup-list{display:flex;gap:8px;overflow-x:auto;padding-block:4px}
+@media(max-width:767px){
+ .note-edit-top{padding:8px;gap:4px}
+ .note-edit-done{padding-inline:12px}
+ .note-edit-format{padding:4px;gap:0}
+ .note-edit-history{margin-left:2px}
+ .note-edit-link-dialog[data-slot=dialog-content]{max-width:calc(100vw - 24px)}
+}

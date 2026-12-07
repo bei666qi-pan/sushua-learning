@@ -1,0 +1,4 @@
+import '@/features/courses/materials.css';
+import {importHref} from '@/features/uploads/import-session';
+import {CourseSpace} from '@/features/courses/space';import {isFeatureEnabled} from '@/lib/feature-flags';import {notFound,redirect} from 'next/navigation';
+export const dynamic='force-dynamic';export default async function Page({params,searchParams}:{params:Promise<{id:string}>;searchParams:Promise<{import?:string}>}){if(!isFeatureEnabled('course_space_v2'))notFound();const {id}=await params;if(id==='demo')redirect('/home');if((await searchParams).import==='1')redirect(importHref({workspace:id,returnTo:`/courses/${id}?tab=materials`}));return <CourseSpace key={id} courseId={id} progressiveEnabled={isFeatureEnabled('course_progressive_learning')} notebookEnabled={isFeatureEnabled('course_notebooks')} classChecksEnabled={isFeatureEnabled('course_learning_checks')} retestsEnabled={isFeatureEnabled('course_retests')}/>;}

@@ -1,0 +1,10 @@
+[project]
+name = "sushua-markitdown-adapter"
+version = "1.0.0"
+description = "OCR-off MarkItDown helper for sushua document parse"
+requires-python = ">=3.10"
+# Production installs markitdown==0.1.7 with --no-deps plus requirements.txt
+# so Magika/ONNX never enter the worker image. OCR/plugins are never enabled.
+dependencies = [
+  "markitdown==0.1.7",
+]

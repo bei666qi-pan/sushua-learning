@@ -1,0 +1,26 @@
+.git
+.github
+.next
+.next-*
+node_modules
+**/.venv
+**/__pycache__
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+**/*.pyc
+data
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+.env
+.env.*
+npm-debug.log*
+design
+
+.cnb-results
+
+# CI orchestration does not affect the application image filesystem.
+.cnb.yml
+ops/cnb

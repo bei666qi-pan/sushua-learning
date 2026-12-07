@@ -1,0 +1,2 @@
+import {QuestionManagementPanel} from '@/features/questions/question-management-panel';
+export default async function Page({params,searchParams}:{params:Promise<{workspaceId:string}>;searchParams:Promise<{document?:string;returnTo?:string;selected?:string}>}){const {workspaceId}=await params;const query=await searchParams;return <QuestionManagementPanel workspaceId={workspaceId} documentVersionId={query.document??''} returnTo={query.returnTo} selected={query.selected}/>;}

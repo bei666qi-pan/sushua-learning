@@ -1,0 +1,57 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ],
+      "@sushua/job-contracts": [
+        "./packages/job-contracts/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "**/*.ts",
+    "**/*.tsx",
+    ".next-continuation-check/types/**/*.ts",
+    ".next-dev/types/**/*.ts",
+    ".next-latency-acceptance/types/**/*.ts",
+    ".next-latency-created-history/types/**/*.ts",
+    ".next-latency-current-20260913/types/**/*.ts",
+    ".next-latency-final/types/**/*.ts",
+    ".next-latency-ui-20260913/types/**/*.ts",
+    ".next-latency-ui-reuse/types/**/*.ts",
+    ".next-ui-polish/types/**/*.ts",
+    ".next-v2-acceptance/types/**/*.ts",
+    ".next-validation/types/**/*.ts",
+    ".next/types/**/*.ts",
+    "data/v2-baseline/build-node22/types/**/*.ts",
+    "next-env.d.ts",
+    ".next-dev/dev/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "data"
+  ]
+}

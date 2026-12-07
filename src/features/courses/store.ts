@@ -1,0 +1,106 @@
+import {currentGenerationLocale} from '@/i18n/generation';
+import type {CourseSummary} from './library';
+import {ensureMaterialNote} from './material-notes-store';
+import type {OptimizationOptions} from './note-optimization';
+import {isEnergyUnlimited} from '@/features/energy/server';
+import {readLearningContents,readReviewAvailability} from './learning-content-store';
+import {readCourseMaterials,courseMaterialCountSql} from './materials-store';
+import {isFeatureEnabled} from '@/lib/feature-flags';
+import {courseRecommendations} from './recommendations';
+import {reconcileStudyPlan} from './study-plan-store';
+import {eligibleMatchCards,type MatchCard} from './matching';
+import {createHash} from 'node:crypto';
+import {v7 as uuidv7} from 'uuid';
+import type {PostgresRuntime,TenantTransaction} from '@/db/postgres/runtime';
+import {requireSiteOrTaskConsent} from '@/features/ai/site-consent';
+import type {CourseArtifact,CourseDetail,CourseSource,StudyTask} from './model';
+export type CourseActor={learnerId:string;workspaceId:string;userId?:string};
+const projection='id,kind,title,body,version,created_at AS "createdAt",updated_at AS "updatedAt"';
+async function own(tx:TenantTransaction,a:CourseActor){const row=(await tx.query<{id:string;title:string;archived:boolean}>('SELECT id,title,course_archived_at IS NOT NULL AS archived FROM workspaces WHERE id=$1 AND created_by_learner_id=$2 AND deleted_at IS NULL',[a.workspaceId,a.learnerId])).rows[0];if(!row)throw Error('not_found');return row;}
+export function createCourseStore(runtime:PostgresRuntime){
+ const store={
+ async today(learnerId:string){const items=await store.list(learnerId);const plans=await runtime.withTenant({learnerId},async tx=>{
+ const rows=(await tx.query<{courseId:string;courseTitle:string;id:string;body:{tasks:StudyTask[];examDate?:string}}>(`SELECT DISTINCT ON(a.workspace_id) a.workspace_id AS "courseId",w.title AS "courseTitle",a.id,a.body FROM course_artifacts a JOIN workspaces w ON w.id=a.workspace_id WHERE a.learner_id=$1 AND w.created_by_learner_id=$1 AND a.kind='plan' AND w.course_archived_at IS NULL AND w.deleted_at IS NULL ORDER BY a.workspace_id,a.updated_at DESC`,[learnerId])).rows;
+ for(let i=0;i<rows.length;i++)rows[i]=await reconcileStudyPlan(tx,{learnerId,workspaceId:rows[i].courseId},rows[i]);return rows;});return {items,plans,...(isFeatureEnabled('course_progressive_learning')?await courseRecommendations(runtime,learnerId):{})};},
+ async weakTopics(a:CourseActor){return runtime.withTenant(a,async tx=>{await own(tx,a);return (await tx.query<{chapter:string}>(`SELECT DISTINCT qv.chapter FROM responses r JOIN attempts a ON a.id=r.attempt_id JOIN question_versions qv ON qv.id=r.question_version_id WHERE r.workspace_id=$1 AND a.learner_id=$2 AND r.correctness IN ('incorrect','partial') AND qv.chapter IS NOT NULL LIMIT 20`,[a.workspaceId,a.learnerId])).rows.map(r=>r.chapter);});},
+ async list(learnerId:string){return runtime.withTenant({learnerId},async tx=>(await tx.query<CourseSummary>(`SELECT id,title,slug,course_archived_at IS NOT NULL AS archived,${courseMaterialCountSql} AS "documentCount",(SELECT count(*)::int FROM review_states r JOIN flashcards c ON c.id=r.flashcard_id AND c.workspace_id=r.workspace_id JOIN flashcard_versions v ON v.id=c.current_version_id AND v.flashcard_id=c.id AND v.workspace_id=c.workspace_id WHERE r.workspace_id=w.id AND r.learner_id=$1 AND r.reps>0 AND r.due<=now() AND c.status='ready' AND c.deleted_at IS NULL) AS "dueCount" FROM workspaces w WHERE created_by_learner_id=$1 AND deleted_at IS NULL AND NOT classroom_storage ORDER BY updated_at DESC`,[learnerId])).rows);},
+ async detail(a:CourseActor):Promise<CourseDetail>{return runtime.withTenant({learnerId:a.learnerId,userId:a.userId},async tx=>{
+ const course=await own(tx,a);
+ const documents=(await tx.query<{id:string;versionId:string;title:string;status:string;createdAt:string}>(`SELECT d.id,coalesce(d.current_version_id,(SELECT id FROM document_versions v WHERE v.document_id=d.id ORDER BY version DESC LIMIT 1)) AS "versionId",manual_mode AS mode,mime_type AS "mimeType",filename AS title,parse_status AS status,created_at AS "createdAt" FROM documents d WHERE workspace_id=$1 AND deleted_at IS NULL ORDER BY coalesce((SELECT e.bvid FROM course_link_episodes e WHERE e.document_version_id=d.current_version_id),''),coalesce((SELECT e.page FROM course_link_episodes e WHERE e.document_version_id=d.current_version_id),0),created_at`,[a.workspaceId])).rows;
+ const artifacts=(await tx.query<CourseArtifact>(`SELECT ${projection},CASE WHEN kind='audio' THEN (SELECT j.output_locale FROM course_jobs j WHERE j.id=course_artifacts.id AND j.workspace_id=course_artifacts.workspace_id AND j.learner_id=course_artifacts.learner_id) END AS "outputLocale" FROM course_artifacts WHERE workspace_id=$1 AND learner_id=$2 AND (kind<>'note' OR body->>'sessionId' IS NULL) AND body->>'noteRole' IS DISTINCT FROM 'ai-check' AND body->>'summaryRootId' IS NULL ORDER BY updated_at DESC LIMIT 200`,[a.workspaceId,a.learnerId])).rows;
+ const jobs=(await tx.query<CourseDetail['jobs'][number]>(`SELECT id,kind,state,error,error_code AS "errorCode",resume_request_id AS "resumeRequestId",coalesce(energy_need->'work',jsonb_build_object('source','course','id',id)) AS "resumeWork",result,input->>'episodeId' AS "episodeId",CASE WHEN kind='chat' THEN input->>'question' END AS question,input->>'scopeKey' AS "scopeKey",input->>'mode' AS mode,input->>'documentVersionId' AS "documentVersionId",output_locale AS "outputLocale",created_at AS "createdAt" FROM course_jobs WHERE workspace_id=$1 AND learner_id=$2 AND coalesce(input->>'mode','')<>'note-visual' ORDER BY created_at DESC LIMIT 50`,[a.workspaceId,a.learnerId])).rows;
+ const counts=(await tx.query<{readyCount:number;practiceSourceCount:number;hasUnscopedPractice:boolean;cardCount:number;dueCount:number;answeredCount:number;correctCount:number}>(`SELECT (SELECT count(*)::int FROM questions WHERE workspace_id=$1 AND status='ready') AS "readyCount",(SELECT count(DISTINCT coalesce(section.session_id,session.id,version.document_id))::int
+  FROM questions q JOIN question_sources source ON source.question_version_id=q.current_version_id AND source.workspace_id=q.workspace_id
+  JOIN document_versions version ON version.id=source.document_version_id AND version.workspace_id=q.workspace_id
+  JOIN documents document ON document.id=version.document_id AND document.workspace_id=q.workspace_id AND document.deleted_at IS NULL
+  LEFT JOIN course_note_sections section ON section.document_version_id=version.id AND section.workspace_id=q.workspace_id AND section.learner_id=$2
+  LEFT JOIN course_sessions session ON session.source_document_id=version.id AND session.workspace_id=q.workspace_id AND session.learner_id=$2
+  WHERE q.workspace_id=$1 AND q.status='ready' AND NOT q.excluded_from_practice) AS "practiceSourceCount",
+  EXISTS(SELECT 1 FROM questions q WHERE q.workspace_id=$1 AND q.status='ready' AND q.current_version_id IS NOT NULL AND NOT q.excluded_from_practice
+   AND NOT EXISTS(SELECT 1 FROM question_sources source
+    JOIN document_versions version ON version.id=source.document_version_id AND version.workspace_id=source.workspace_id
+    JOIN documents document ON document.id=version.document_id AND document.workspace_id=source.workspace_id AND document.deleted_at IS NULL
+     AND (document.current_version_id=version.id OR document.current_version_id IS NULL)
+    WHERE source.workspace_id=q.workspace_id AND source.question_version_id=q.current_version_id)) AS "hasUnscopedPractice",(SELECT count(*)::int FROM flashcards WHERE workspace_id=$1 AND status='ready' AND deleted_at IS NULL) AS "cardCount",(SELECT count(*)::int FROM review_states r JOIN flashcards c ON c.id=r.flashcard_id AND c.workspace_id=r.workspace_id JOIN flashcard_versions v ON v.id=c.current_version_id AND v.flashcard_id=c.id AND v.workspace_id=c.workspace_id WHERE r.workspace_id=$1 AND r.learner_id=$2 AND r.reps>0 AND r.due<=now() AND c.status='ready' AND c.deleted_at IS NULL) AS "dueCount",(SELECT count(*)::int FROM responses WHERE workspace_id=$1 AND attempt_id IN (SELECT id FROM attempts WHERE learner_id=$2)) AS "answeredCount",(SELECT count(*)::int FROM responses WHERE workspace_id=$1 AND attempt_id IN (SELECT id FROM attempts WHERE learner_id=$2) AND correctness='correct') AS "correctCount"`,[a.workspaceId,a.learnerId])).rows[0];
+ for(let i=0;i<artifacts.length;i++)if(artifacts[i].kind==='plan')artifacts[i]=await reconcileStudyPlan(tx,a,artifacts[i]);
+ const materials=await readCourseMaterials(tx,a);
+ const contents=await readLearningContents(tx,a,materials);
+ for(const material of materials)material.sourceVersionIds=contents.find(item=>item.id===material.id)?.documentVersionIds;
+ const reviewAvailability=await readReviewAvailability(tx,a,contents);
+ return {...course,...counts,...reviewAvailability,activeContentCount:contents.filter(item=>!item.archived).length,documents,materials,artifacts,jobs,learnerId:a.learnerId};
+ });},
+ async update(a:CourseActor,input:{title?:string;archived?:boolean}){return runtime.withTenant(a,async tx=>{await own(tx,a);await tx.query('UPDATE workspaces SET title=coalesce($3,title),course_archived_at=CASE WHEN $4::boolean IS NULL THEN course_archived_at WHEN $4 THEN now() ELSE NULL END,updated_at=now() WHERE id=$1 AND created_by_learner_id=$2',[a.workspaceId,a.learnerId,input.title??null,input.archived??null]);});},
+ async saveArtifact(a:CourseActor,input:{id?:string;kind:string;title:string;body:Record<string,unknown>;version?:number;creationKey?:string}){return runtime.withTenant(a,async tx=>{
+ await own(tx,a);
+ if(input.id){if((await tx.query("SELECT id FROM course_artifacts WHERE id=$1 AND body->>'noteLayout'='chapters-v1'",[input.id])).rows.length)throw Error('chaptered_note_required');const row=(await tx.query<CourseArtifact>(`UPDATE course_artifacts SET title=$4,body=$5::jsonb,version=version+1,updated_at=now() WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 AND version=$6 AND kind=$7 RETURNING ${projection}`,[input.id,a.workspaceId,a.learnerId,input.title,JSON.stringify(input.body),input.version,input.kind])).rows[0];if(!row)throw Error('version_conflict');return row;}
+ if(input.creationKey){await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',[a.workspaceId+input.creationKey]);const existing=(await tx.query<CourseArtifact>(`SELECT ${projection} FROM course_artifacts WHERE workspace_id=$1 AND learner_id=$2 AND creation_key=$3`,[a.workspaceId,a.learnerId,input.creationKey])).rows[0];if(existing){if(existing.kind!==input.kind||existing.title!==input.title||canonical(existing.body)!==canonical(input.body))throw Error('idempotency_conflict');return existing;}}
+ const saved=(await tx.query<CourseArtifact>(`INSERT INTO course_artifacts(id,workspace_id,learner_id,kind,title,body,creation_key) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7) RETURNING ${projection}`,[uuidv7(),a.workspaceId,a.learnerId,input.kind,input.title,JSON.stringify(input.body),input.creationKey??null])).rows[0];
+ if(input.kind==='recording'&&input.body.notebookId)await tx.query('UPDATE course_notebooks SET recording_id=$1 WHERE id=$2 AND workspace_id=$3 AND learner_id=$4',[saved.id,input.body.notebookId,a.workspaceId,a.learnerId]);
+ return saved;
+ });},
+ async history(a:CourseActor,id:string,version?:number){return runtime.withTenant(a,async tx=>{await own(tx,a);return (await tx.query('SELECT version,title,body,created_at AS "createdAt" FROM course_artifact_versions WHERE artifact_id=$1 AND workspace_id=$2 AND learner_id=$3 AND ($4::integer IS NULL OR version=$4) ORDER BY version DESC LIMIT 50',[id,a.workspaceId,a.learnerId,version??null])).rows;});},
+ async sources(a:CourseActor,versionId?:string):Promise<CourseSource[]>{return runtime.withTenant(a,async tx=>{await own(tx,a);return (await tx.query<CourseSource>(`SELECT b.id,b.workspace_id AS "workspaceId",coalesce(nullif(b.markdown,''),b.text) AS text,d.filename AS title,b.document_version_id AS "documentVersionId",p.page_number AS page,b.source_start_ms AS "startMs" FROM blocks b JOIN pages p ON p.id=b.page_id AND p.workspace_id=b.workspace_id JOIN document_versions v ON v.id=b.document_version_id JOIN documents d ON d.id=v.document_id WHERE b.workspace_id=$1 AND b.deleted_at IS NULL AND d.deleted_at IS NULL AND ($2::uuid IS NULL OR b.document_version_id=$2) AND (d.current_version_id=b.document_version_id OR d.current_version_id IS NULL) AND coalesce(b.text,b.markdown,'')<>'' ORDER BY d.created_at,p.page_number,b.reading_order LIMIT CASE WHEN $2::uuid IS NULL THEN 5000 ELSE 30000 END`,[a.workspaceId,versionId??null])).rows;});},
+ async schedule(a:CourseActor,kind:string,input:Record<string,unknown>,key:string){return runtime.withTenant(a,async tx=>{
+ await own(tx,a);await requireSiteOrTaskConsent(tx,a.learnerId,undefined);
+ if(kind==='note'&&typeof input.documentVersionId==='string'&&(!input.mode||input.mode==='material-summary'))return ensureMaterialNote(tx,a,input.documentVersionId);
+ await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',['course-budget:'+a.learnerId]);
+ const hash=createHash('sha256').update(JSON.stringify({kind,input,...(currentGenerationLocale() !== "zh-CN" ? {outputLocale:currentGenerationLocale()} : {})})).digest('hex');
+ const prior=(await tx.query<{id:string;input_hash:string}>('SELECT id,input_hash FROM course_jobs WHERE learner_id=$1 AND workspace_id=$2 AND request_key=$3',[a.learnerId,a.workspaceId,key])).rows[0];
+ if(prior){if(prior.input_hash!==hash)throw Error('idempotency_conflict');return {id:prior.id};}
+ const count=(await tx.query<{total:number;active:number}>(`SELECT count(*)::int AS total,count(*) FILTER(WHERE state IN ('queued','running'))::int AS active FROM course_jobs WHERE learner_id=$1 AND coalesce(input->>'mode','')<>'note-visual' AND created_at>=date_trunc('day',now())`,[a.learnerId])).rows[0];
+ if((!await isEnergyUnlimited(tx)&&count.total>=30)||count.active>=3)throw Error('course_quota_exceeded');
+ return (await tx.query<{id:string}>('INSERT INTO course_jobs(id,workspace_id,learner_id,kind,input,input_hash,request_key) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id',[uuidv7(),a.workspaceId,a.learnerId,kind,JSON.stringify(input),hash,key])).rows[0];
+ });},
+ async scheduleNoteOrganization(a:CourseActor,noteId:string,version:number,key:string,noteSettings?:unknown,options:OptimizationOptions={}){const {parseOptimizationOptions,noteTarget}=await import('./note-optimization');const request=parseOptimizationOptions(options);return runtime.withTenant(a,async tx=>{
+  await own(tx,a);await requireSiteOrTaskConsent(tx,a.learnerId,undefined);
+  await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',['course-budget:'+a.learnerId]);
+  const prior=(await tx.query<{id:string;kind:string;input:Record<string,unknown>}>('SELECT id,kind,input FROM course_jobs WHERE learner_id=$1 AND workspace_id=$2 AND request_key=$3',[a.learnerId,a.workspaceId,key])).rows[0];
+  if(prior){if(prior.kind!=='note'||prior.input.mode!=='reorganize'||prior.input.noteId!==noteId||prior.input.version!==version||canonical(prior.input.optimizationOptions??{})!==canonical(request))throw Error('idempotency_conflict');return {id:prior.id};}
+  const note=(await tx.query<CourseArtifact>(`SELECT ${projection} FROM course_artifacts WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 AND kind='note' AND coalesce(body->>'noteRole','')<>'organization-preview' FOR SHARE`,[noteId,a.workspaceId,a.learnerId])).rows[0];
+  if(!note)throw Error('not_found');if(note.version!==version)throw Error('version_conflict');
+  const notebook=typeof note.body.notebookId==='string'?(await tx.query('SELECT id,version,cards FROM course_notebooks WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 FOR SHARE',[note.body.notebookId,a.workspaceId,a.learnerId])).rows[0]:undefined;
+  if(note.body.notebookId&&!notebook)throw Error('not_found');
+  let base=note.body,range=request.range,originalRange=request.range;
+  if(request.parentCandidateId){
+   const parent=(await tx.query<CourseArtifact>(`SELECT ${projection} FROM course_artifacts WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 AND kind='note' FOR SHARE`,[request.parentCandidateId,a.workspaceId,a.learnerId])).rows[0];
+   if(!parent||parent.body.noteRole!=='organization-preview'||parent.body.previewState!=='pending'||parent.body.partial===true||parent.body.targetNoteId!==noteId||parent.body.targetVersion!==version)throw Error('version_conflict');
+   if(parent.body.targetNotebookVersion!==undefined&&parent.body.targetNotebookVersion!==notebook?.version)throw Error('version_conflict');
+   base={...note.body,content:parent.body.content,presentation:parent.body.presentation};range=parent.body.selectionRange as OptimizationOptions['range'];originalRange=parent.body.originalRange as OptimizationOptions['range'];
+  }
+  noteTarget(base.content as import('./model').NoteNode,range);
+  const active=(await tx.query<{id:string;input:Record<string,unknown>}>("SELECT id,input FROM course_jobs WHERE learner_id=$1 AND workspace_id=$2 AND kind='note' AND input->>'mode'='reorganize' AND input->>'noteId'=$3 AND state IN ('queued','running') LIMIT 1",[a.learnerId,a.workspaceId,noteId])).rows[0];
+  if(active){if(active.input.version===version&&canonical(active.input.optimizationOptions??{})===canonical(request))return {id:active.id};throw Error('note_optimization_running');}
+  const count=(await tx.query<{total:number;active:number}>(`SELECT count(*)::int AS total,count(*) FILTER(WHERE state IN ('queued','running'))::int AS active FROM course_jobs WHERE learner_id=$1 AND coalesce(input->>'mode','')<>'note-visual' AND created_at>=date_trunc('day',now())`,[a.learnerId])).rows[0];
+  if((!await isEnergyUnlimited(tx)&&count.total>=30)||count.active>=3)throw Error('course_quota_exceeded');
+  const classroomId=typeof note.body.sessionId==='string'&&(await tx.query('SELECT id FROM classroom_records WHERE id=$1 AND workspace_id=$2 AND learner_id=$3',[note.body.sessionId,a.workspaceId,a.learnerId])).rows.length?note.body.sessionId:undefined;
+  const input={mode:'reorganize',autoApply:true,noteId,version,title:note.title,sourceNoteBody:base,optimizationOptions:request,userInstruction:request.instruction??'',instruction:request.instruction??'优化排版并润色表达，保留全部知识内容。',...(request.parentCandidateId?{parentCandidateId:request.parentCandidateId}:{}),...(range?{range,originalRange}:{}),...(classroomId?{context:{kind:'classroom',classroomId}}:{}),...(noteSettings?{noteSettings}:{}),...(notebook?{notebookVersion:notebook.version,notebookSnapshot:notebook}:{})};
+  const hash=createHash('sha256').update(JSON.stringify({kind:'note',input,...(currentGenerationLocale() !== 'zh-CN' ? {outputLocale:currentGenerationLocale()} : {})})).digest('hex');
+  return (await tx.query<{id:string}>('INSERT INTO course_jobs(id,workspace_id,learner_id,kind,input,input_hash,request_key) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id',[uuidv7(),a.workspaceId,a.learnerId,'note',JSON.stringify(input),hash,key])).rows[0];
+ });},
+ async cancel(a:CourseActor,id:string){return runtime.withTenant(a,async tx=>{await own(tx,a);await tx.query("UPDATE course_jobs SET state='cancelled',updated_at=now() WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 AND state IN ('queued','running')",[id,a.workspaceId,a.learnerId]);});},
+ async retry(a:CourseActor,id:string){return runtime.withTenant(a,async tx=>{await own(tx,a);await requireSiteOrTaskConsent(tx,a.learnerId,undefined);await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',['course-budget:'+a.learnerId]);const active=(await tx.query<{count:number}>("SELECT count(*)::int AS count FROM course_jobs WHERE learner_id=$1 AND coalesce(input->>'mode','')<>'note-visual' AND state IN ('queued','running')",[a.learnerId])).rows[0];if(active.count>=3)throw Error('course_quota_exceeded');const row=(await tx.query<{id:string}>("UPDATE course_jobs SET state='queued',error=NULL,error_code=NULL,updated_at=now() WHERE id=$1 AND workspace_id=$2 AND learner_id=$3 AND state='failed' AND NOT(note_checkpoint ? 'pending') AND NOT EXISTS(SELECT 1 FROM course_note_drafts d WHERE d.job_id=course_jobs.id AND d.state='sent') AND attempt<3 AND created_at>now()-interval '1 day' RETURNING id",[id,a.workspaceId,a.learnerId])).rows[0];if(!row)throw Error('retry_unavailable');return row;});},
+ async gameCards(a:CourseActor){return runtime.withTenant(a,async tx=>{await own(tx,a);const rows=(await tx.query<MatchCard>(`SELECT c.id,v.front,v.back,c.deck_id AS "deckId",d.title AS "deckTitle" FROM flashcards c JOIN flashcard_versions v ON v.id=c.current_version_id AND v.workspace_id=c.workspace_id JOIN flashcard_decks d ON d.id=c.deck_id AND d.workspace_id=c.workspace_id WHERE c.workspace_id=$1 AND c.status='ready' AND c.type='basic' AND c.deleted_at IS NULL AND d.deleted_at IS NULL ORDER BY c.created_at,c.id`,[a.workspaceId])).rows;return eligibleMatchCards(rows);});},
+ };return store;
+}
+
+function canonical(value:unknown):string{if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';if(value&&typeof value==='object')return '{'+Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>JSON.stringify(k)+':'+canonical(v)).join(',')+'}';return JSON.stringify(value);}

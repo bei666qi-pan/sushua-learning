@@ -1,0 +1,10 @@
+-- Aggregate the ledger once before joining the display buckets. Keep permissions and ledger boundaries.
+CREATE OR REPLACE FUNCTION console_costs_v2(p_from timestamptz,p_to timestamptz) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=public,pg_temp AS $$
+ WITH ledger AS(SELECT created_at,state,actual_cost,reserved_cost FROM ai_budget_reservations WHERE created_at>=p_from AND created_at<p_to),
+ totals AS(SELECT date_trunc(CASE WHEN p_to-p_from<=interval '1 day' THEN 'hour' ELSE 'day' END,created_at AT TIME ZONE 'Asia/Shanghai') AS at,sum(actual_cost) AS cost FROM ledger WHERE state='settled' GROUP BY 1),
+ buckets AS(SELECT generate_series(date_trunc(CASE WHEN p_to-p_from<=interval '1 day' THEN 'hour' ELSE 'day' END,p_from AT TIME ZONE 'Asia/Shanghai'),date_trunc(CASE WHEN p_to-p_from<=interval '1 day' THEN 'hour' ELSE 'day' END,p_to AT TIME ZONE 'Asia/Shanghai'),CASE WHEN p_to-p_from<=interval '1 day' THEN interval '1 hour' ELSE interval '1 day' END) AS at)
+ SELECT jsonb_build_object('recorded',coalesce((SELECT sum(actual_cost) FROM ledger WHERE state='settled'),0),'reserved',coalesce((SELECT sum(reserved_cost) FROM ledger WHERE state IN('reserved','unknown')),0),'unknown',(SELECT count(*) FROM ledger WHERE state='unknown'),'calls',(SELECT count(*) FROM ledger),'courseUnpriced',(SELECT count(*) FROM course_jobs WHERE created_at>=p_from AND created_at<p_to AND usage IS NOT NULL),'parsing',(SELECT jsonb_build_object('cost',coalesce(sum(cost) FILTER(WHERE state='settled'),0),'calls',count(*),'unknown',count(*) FILTER(WHERE state='unknown'),'pages',coalesce(sum(billed_pages) FILTER(WHERE state='settled'),0)) FROM document_parse_usage WHERE created_at>=p_from AND created_at<p_to),'trend',(SELECT jsonb_agg(jsonb_build_object('at',b.at,'cost',coalesce(t.cost,0)) ORDER BY b.at) FROM buckets b LEFT JOIN totals t ON t.at=b.at),'from',p_from,'asOf',p_to,'coverage','仅模型预算账本已结算金额；解析按页费用与历史估算另列；课程用量未逐条核价，不合并为全站账单')
+$$;
+REVOKE ALL ON FUNCTION console_costs_v2(timestamptz,timestamptz) FROM PUBLIC;
+

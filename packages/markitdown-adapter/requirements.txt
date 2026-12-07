@@ -1,0 +1,24 @@
+# Runtime extras for MarkItDown 0.1.7 without Magika/ONNX.
+# markitdown itself is installed with --no-deps in the worker image.
+pypdf==6.21.4
+pdfplumber==0.11.10
+pypdfium2==5.13.0
+Pillow==13.0.0
+beautifulsoup4==4.15.0
+charset-normalizer==3.5.1
+defusedxml==0.7.1
+markdownify==1.2.3
+requests==2.34.2
+lxml==6.1.3
+mammoth==1.11.0
+pdfminer.six==20260107
+python-pptx==1.0.2
+cobble==0.1.4
+soupsieve==2.9.2
+six==1.17.0
+idna==3.19
+urllib3==2.8.0
+certifi==2026.10.18
+XlsxWriter==3.2.9
+openpyxl==3.1.5
+typing_extensions==4.16.0

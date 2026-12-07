@@ -1,0 +1,126 @@
+CREATE OR REPLACE FUNCTION write_attempt_responses_v1(
+  p_attempt_id uuid,
+  p_workspace_id uuid,
+  p_responses jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_attempt attempts%ROWTYPE;
+  v_item jsonb;
+  v_existing responses%ROWTYPE;
+  v_created boolean := false;
+  v_keys text[] := ARRAY[]::text[];
+  v_key text;
+  v_output jsonb := '[]'::jsonb;
+BEGIN
+  IF app_current_learner_id() IS NULL
+    OR app_current_workspace_id() IS DISTINCT FROM p_workspace_id THEN
+    RAISE EXCEPTION 'invalid_response_context' USING ERRCODE = 'P0001';
+  END IF;
+  IF p_responses IS NULL
+    OR jsonb_typeof(p_responses) <> 'array'
+    OR jsonb_array_length(p_responses) NOT BETWEEN 1 AND 100 THEN
+    RAISE EXCEPTION 'invalid_response_batch' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT * INTO v_attempt
+  FROM attempts
+  WHERE id = p_attempt_id
+    AND workspace_id = p_workspace_id
+    AND learner_id = app_current_learner_id()
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'attempt_not_found' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_attempt.status <> 'active' THEN
+    RAISE EXCEPTION 'attempt_not_active' USING ERRCODE = 'P0001';
+  END IF;
+
+  FOR v_item IN SELECT value FROM jsonb_array_elements(p_responses) LOOP
+    IF jsonb_typeof(v_item) <> 'object'
+      OR v_item - ARRAY['id','questionVersionId','sequence','response','normalizedResponse','correctness','score','maxScore','durationMs'] <> '{}'::jsonb
+      OR NOT (v_item ?& ARRAY['id','questionVersionId','sequence','response','normalizedResponse','correctness','score','maxScore','durationMs'])
+      OR substring(v_item->>'id' FROM 15 FOR 1) <> '7'
+      OR substring(v_item->>'questionVersionId' FROM 15 FOR 1) <> '7'
+      OR jsonb_typeof(v_item->'sequence') <> 'number'
+      OR (v_item->>'sequence')::numeric < 1
+      OR (v_item->>'sequence')::numeric <> trunc((v_item->>'sequence')::numeric)
+      OR jsonb_typeof(v_item->'response') <> 'array'
+      OR jsonb_typeof(v_item->'normalizedResponse') <> 'array'
+      OR v_item->>'correctness' NOT IN ('correct','incorrect','partial','ungraded')
+      OR jsonb_typeof(v_item->'score') <> 'number'
+      OR jsonb_typeof(v_item->'maxScore') <> 'number'
+      OR (v_item->>'score')::numeric < 0
+      OR (v_item->>'maxScore')::numeric <= 0
+      OR jsonb_typeof(v_item->'durationMs') <> 'number'
+      OR (v_item->>'durationMs')::numeric < 0
+      OR (v_item->>'durationMs')::numeric <> trunc((v_item->>'durationMs')::numeric) THEN
+      RAISE EXCEPTION 'invalid_response_batch' USING ERRCODE = 'P0001';
+    END IF;
+    v_key := (v_item->>'questionVersionId') || ':' || (v_item->>'sequence');
+    IF v_key = ANY(v_keys) THEN
+      RAISE EXCEPTION 'duplicate_response_sequence' USING ERRCODE = 'P0001';
+    END IF;
+    v_keys := array_append(v_keys, v_key);
+    IF NOT EXISTS (
+      SELECT 1 FROM question_versions
+      WHERE id = (v_item->>'questionVersionId')::uuid
+        AND workspace_id = p_workspace_id
+    ) THEN
+      RAISE EXCEPTION 'question_version_not_found' USING ERRCODE = 'P0001';
+    END IF;
+    SELECT * INTO v_existing
+    FROM responses
+    WHERE attempt_id = p_attempt_id
+      AND question_version_id = (v_item->>'questionVersionId')::uuid
+      AND sequence = (v_item->>'sequence')::integer
+    FOR UPDATE;
+    IF FOUND AND (
+      v_existing.response <> v_item->'response'
+      OR v_existing.normalized_response <> v_item->'normalizedResponse'
+      OR v_existing.correctness::text <> v_item->>'correctness'
+      OR v_existing.score <> (v_item->>'score')::numeric
+      OR v_existing.max_score <> (v_item->>'maxScore')::numeric
+      OR v_existing.duration_ms <> (v_item->>'durationMs')::integer
+    ) THEN
+      RAISE EXCEPTION 'response_idempotency_conflict' USING ERRCODE = 'P0001';
+    END IF;
+  END LOOP;
+
+  FOR v_item IN SELECT value FROM jsonb_array_elements(p_responses) LOOP
+    SELECT * INTO v_existing
+    FROM responses
+    WHERE attempt_id = p_attempt_id
+      AND question_version_id = (v_item->>'questionVersionId')::uuid
+      AND sequence = (v_item->>'sequence')::integer;
+    IF NOT FOUND THEN
+      INSERT INTO responses(
+        id, workspace_id, attempt_id, question_version_id, sequence, response,
+        normalized_response, correctness, score, max_score, duration_ms
+      ) VALUES (
+        (v_item->>'id')::uuid, p_workspace_id, p_attempt_id,
+        (v_item->>'questionVersionId')::uuid, (v_item->>'sequence')::integer,
+        v_item->'response', v_item->'normalizedResponse', (v_item->>'correctness')::response_correctness,
+        (v_item->>'score')::numeric, (v_item->>'maxScore')::numeric, (v_item->>'durationMs')::integer
+      ) RETURNING * INTO v_existing;
+      v_created := true;
+    END IF;
+    v_output := v_output || jsonb_build_array(jsonb_build_object(
+      'id', v_existing.id,
+      'questionVersionId', v_existing.question_version_id,
+      'sequence', v_existing.sequence,
+      'response', v_existing.response,
+      'normalizedResponse', v_existing.normalized_response,
+      'correctness', v_existing.correctness,
+      'score', v_existing.score,
+      'maxScore', v_existing.max_score
+    ));
+  END LOOP;
+  RETURN jsonb_build_object('status', CASE WHEN v_created THEN 'created' ELSE 'replayed' END, 'responses', v_output);
+END;
+$$;
+REVOKE ALL ON FUNCTION write_attempt_responses_v1(uuid, uuid, jsonb) FROM PUBLIC;
